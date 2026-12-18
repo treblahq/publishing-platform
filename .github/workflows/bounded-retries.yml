@@ -1,0 +1,71 @@
+name: Release bounded delivery retries
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publishing-platform-production
+  cancel-in-progress: false
+
+jobs:
+  hotfix:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    environment: production
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Apply only the tested change to the live release
+        run: |
+          git switch --detach 931f133c372769a2ac7c1344400b04d8be3b9fda
+          git show --format= 737d1a1ac125583062206279ef286e898cfc7d88 | git apply --index
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .nvmrc
+      - name: Check production target and binding
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
+        run: |
+          node tooling/hydrate-production-config.mjs apps/worker/wrangler.json /tmp/worker.json
+          node tooling/production-readiness.mjs /tmp/worker.json
+          cat > /tmp/target.mjs <<'NODE'
+          const { CLOUDFLARE_ACCOUNT_ID: account, CLOUDFLARE_D1_DATABASE_ID: database, CLOUDFLARE_API_TOKEN: token } = process.env;
+          const base = 'https://api.cloudflare.com/client/v4/accounts/' + account + '/workers/scripts/publishing-platform-production';
+          async function read(path) {
+            const res = await fetch(base + path, { headers: { Authorization: 'Bearer ' + token },redirect:'error' });
+            const data = await res.json();
+            if(!res.ok || !data.success) throw new Error('Target check failed for ' + path + ' (HTTP ' + res.status + ', code ' + data.errors?.[0]?.code + ')');
+            return data.result;
+          }
+          const versions = (await read('/deployments')).deployments[0].versions;
+          if (versions.length !== 1 || versions[0].version_id !== process.argv[2] || versions[0].percentage !== 100) throw new Error('Unexpected active release');
+          const { bindings } = await read('/settings');
+          if (!bindings.some(b => b.name === 'LEDGER' && b.type === 'd1' && b.id === database)) throw new Error('Unexpected database');
+          NODE
+          node /tmp/target.mjs 76c2fb69-22db-4f48-987b-037c7258b1e0
+      - run: npm ci --no-audit --no-fund
+      - run: npm run validate
+      - name: Verify Worker bundle
+        run: node_modules/.bin/wrangler versions upload --dry-run --env production --config /tmp/worker.json
+      - name: Release the new version without changing triggers or secrets
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
+          NO_COLOR: '1'
+        run: |
+          set -euo pipefail
+          node /tmp/target.mjs 76c2fb69-22db-4f48-987b-037c7258b1e0
+          node_modules/.bin/wrangler versions upload --keep-vars --env production --config /tmp/worker.json --message 'Bound delivery retries and verify indexed jobs (931f133 + 737d1a1)' | tee /tmp/version.log
+          version="$(awk '/Worker Version ID:/{print $NF}' /tmp/version.log)"
+          [[ "$version" =~ ^[a-f0-9-]{36}$ ]]
+          node_modules/.bin/wrangler versions deploy "$version@100%" --yes --env production --config /tmp/worker.json
+          node /tmp/target.mjs "$version"
+      - run: node tooling/verify-live-health.mjs
