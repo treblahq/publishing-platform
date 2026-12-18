@@ -38,9 +38,18 @@ export function createR2WebAdapter(
         code: 'R2_INVALID_ENTITY', category: 'terminal', message: validation.issues.join('; '),
       });
       const stores = resolveStores(dependencies, tenant);
-      const active = await stageAndActivateEntity(payload.entity, stores);
       const url = new URL(payload.entity.canonicalPath, config.publicBaseUrl).toString();
-      for (let probe = 0; probe < 2; probe += 1) {
+      // Openings serves jobs from an independent public index. Check it before
+      // activating a revision so a stale retry cannot replace a newer listing.
+      const indexed = isIndexedListing(config, payload.entity);
+      if (indexed && !await verifyPublicRoute(dependencies, url, config, payload.entity)) {
+        throw new DeliveryError({
+          code: 'R2_PUBLIC_ROUTE_NOT_READY', category: 'retryable',
+          message: 'Public job data is not ready for this revision',
+        });
+      }
+      const active = await stageAndActivateEntity(payload.entity, stores);
+      for (let probe = indexed ? 1 : 0; probe < 2; probe += 1) {
         if (!await verifyPublicRoute(dependencies, url, config, payload.entity)) {
           throw new DeliveryError({
             code: 'R2_PUBLIC_ROUTE_NOT_READY',
@@ -93,13 +102,44 @@ async function verifyPublicRoute(
   config: R2WebConfig,
   entity: WebEntityRevision,
 ): Promise<boolean> {
-  let response: Response;
-  try { response = await dependencies.request(url, { method: 'GET', redirect: 'follow' }); }
-  catch { return false; }
-  if (!response.ok) return false;
-  const html = await response.text();
-  const canonicalUrl = new URL(entity.canonicalPath, config.canonicalBaseUrl).toString();
-  return html.includes(escapeHtml(entity.title)) && html.includes(escapeHtml(canonicalUrl));
+  const indexed = isIndexedListing(config, entity);
+  try {
+    const response = await dependencies.request(url, {
+      method: 'GET', redirect: indexed ? 'manual' : 'follow', signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) return false;
+    const canonical = new URL(entity.canonicalPath, config.canonicalBaseUrl).toString();
+    const html = await response.text();
+    if (!indexed) return html.includes(escapeHtml(entity.title)) && html.includes(escapeHtml(canonical));
+    if (response.status !== 200 || !response.headers.get('content-type')?.includes('text/html')
+      || !html.includes(`<link rel="canonical" href="${canonical}/">`)) return false;
+    return await matchesPublicJob(dependencies, entity);
+  } catch { return false; }
+}
+
+function isIndexedListing(config: R2WebConfig, entity: WebEntityRevision): boolean {
+  return entity.tenant === 'openings' && entity.kind === 'job'
+    && config.canonicalBaseUrl === 'https://openings.dev'
+    && config.publicBaseUrl === 'https://openings-dev-web-dfy.pages.dev'
+    && /^gh_[a-f0-9]{24}$/u.test(entity.id) && entity.canonicalPath === '/jobs/' + entity.id;
+}
+
+async function matchesPublicJob(dependencies: Dependencies, entity: WebEntityRevision): Promise<boolean> {
+  const root = 'https://raw.githubusercontent.com/openings-dev/data-pipeline/main/snapshots/opportunities/api/jobs/';
+  const response = await dependencies.request(root + entity.id.slice(3, 5) + '.json', {
+    method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(8000),
+  });
+  if (response.status !== 200) return false;
+  const bucket = await response.json() as { items?: Record<string, Record<string, unknown>> } | null;
+  const job = bucket?.items?.[entity.id];
+  if (!job || job.id !== entity.id || job.title !== entity.title || job.factualVersion !== 1
+    || job.issueState !== 'open' || job.publicationHold || entity.status !== 'active') return false;
+  // Match the producer's revision contract. Only freshness changes between
+  // snapshots without a new publication.
+  const bytes = new TextEncoder().encode(JSON.stringify({ ...job, freshness: undefined }));
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  const revision = Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
+  return entity.revision === revision && entity.contentSha256 === revision;
 }
 
 function receipt(tenant: string, kind: string, id: string, revision: string, url: string, at: Date) {

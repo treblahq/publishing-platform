@@ -74,7 +74,8 @@ describe('D1 delivery store', () => {
     };
     const store = createD1DeliveryStore(database, () => ({}));
     await store.commit('openings', 'delivery-1', 7, 'retry_wait', undefined, '2026-09-04T15:07:00.000Z');
-    expect(bound[0]).toEqual(['retry_wait', 'retry_wait', '2026-09-04T15:07:00.000Z', 'openings', 'delivery-1', 7]);
+    expect(bound[0]).toEqual(['openings', 'delivery-1', 4, 4, '2026-09-04T15:07:00.000Z',
+      '+60 minutes', '+15 minutes', '+5 minutes', 'openings', 'delivery-1', 7]);
     expect(database.prepare.mock.calls[0]?.[0]).toContain('COALESCE(?,');
   });
 });

@@ -1,6 +1,7 @@
 import type { ArtifactReference, DeliveryReceipt, DeliveryState } from '@trebla/publishing';
 import { validateDeliveryReceipt, validatePublicationEnvelope } from '@trebla/publishing';
 
+import { MAX_ATTEMPTS, RETRY_MINUTES } from '../coordinator/d1-retry.js';
 import type { DeliveryStateStore, DeliveryWork } from './consume.js';
 
 interface Statement {
@@ -136,10 +137,23 @@ function safeArtifactStatement(database: Database, tenant: string, delivery: str
 }
 
 function stateStatement(database: Database, tenant: string, id: string, token: number, state: DeliveryState, dueAt?: string) {
-  return database.prepare(`UPDATE deliveries SET state = ?, lease_expires_at = NULL,
-    due_at = CASE WHEN ? = 'retry_wait' THEN COALESCE(?, datetime('now', '+5 minutes')) ELSE NULL END,
+  if (state === 'retry_wait') {
+    // Keep attempt history and the lease check in the same atomic update.
+    return database.prepare(`WITH retry AS (
+        SELECT COALESCE(MAX(attempt_number), 0) AS n FROM attempts WHERE tenant_id = ? AND delivery_id = ?
+      )
+      UPDATE deliveries SET (state, due_at) = (
+        SELECT CASE WHEN n >= ? THEN 'needs_attention' ELSE 'retry_wait' END,
+          CASE WHEN n < ? THEN MAX(COALESCE(?, ''), strftime('%Y-%m-%dT%H:%M:%fZ','now',
+            CASE n WHEN 3 THEN ? WHEN 2 THEN ? ELSE ? END)) ELSE NULL END FROM retry
+      ), lease_expires_at = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      WHERE tenant_id = ? AND id = ? AND lease_token = ?`)
+      .bind(tenant, id, MAX_ATTEMPTS, MAX_ATTEMPTS, dueAt ?? null,
+        ...RETRY_MINUTES.map(minutes => `+${String(minutes)} minutes`).reverse(), tenant, id, token);
+  }
+  return database.prepare(`UPDATE deliveries SET state = ?, lease_expires_at = NULL, due_at = NULL,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-    WHERE tenant_id = ? AND id = ? AND lease_token = ?`).bind(state, state, dueAt ?? null, tenant, id, token);
+    WHERE tenant_id = ? AND id = ? AND lease_token = ?`).bind(state, tenant, id, token);
 }
 
 function receiptStatement(

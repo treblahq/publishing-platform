@@ -89,3 +89,38 @@ describe('R2 web adapter', () => {
     await expect(adapter.reconcile({ ...context, receipt: undefined })).resolves.toMatchObject({ status: 'found' });
   });
 });
+
+describe('Openings client-rendered listings', () => {
+  const id = 'gh_0123456789abcdef01234567';
+  const job = { id, title: 'Platform Engineer', factualVersion: 1, issueState: 'open' };
+  const revision = createHash('sha256').update(JSON.stringify(job)).digest('hex');
+  const listing = { ...entity, id, canonicalPath: '/jobs/' + id, content: job, revision, contentSha256: revision };
+  const work = { ...context, config: { ...context.config, publicBaseUrl: 'https://openings-dev-web-dfy.pages.dev' },
+    payload: { ...context.payload, entity: listing } };
+  const shell = '<title>Opportunity</title><link rel="canonical" href="https://openings.dev/jobs/' + id + '/">';
+  function setup(html = shell, item: unknown = { ...job, freshness: 'today' }, status = 200) {
+    const stores = { objects: new Objects(), manifests: new Manifests() };
+    const request = vi.fn((url: string) => Promise.resolve(
+      url === 'https://raw.githubusercontent.com/openings-dev/data-pipeline/main/snapshots/opportunities/api/jobs/01.json'
+        ? Response.json({ items: { [id]: item } }) : new Response(html, { status, headers: { 'content-type': 'text/html' } }),
+    ));
+    return { stores, request, adapter: createR2WebAdapter({ stores, request }) };
+  }
+  it('accepts an exact canonical and the matching live job revision, including reconciliation', async () => {
+    const { adapter, request } = setup();
+    await expect(adapter.deliver(work)).resolves.toMatchObject({ remoteId: 'openings:job:' + id + ':' + revision });
+    expect(request.mock.calls.filter(([url]) => url.includes('.pages.dev/'))).toHaveLength(2);
+    await expect(adapter.reconcile({ ...work, receipt: undefined })).resolves.toMatchObject({ status: 'found' });
+  });
+  it.each([null, { ...job, description: 'changed' }, { ...job, issueState: 'closed' }, { ...job, publicationHold: true }])(
+    'does not activate a missing, changed or withdrawn revision', async item => {
+      const { adapter, stores } = setup(shell, item);
+      await expect(adapter.deliver(work)).rejects.toMatchObject({ category: 'retryable' });
+      expect(stores.objects.values.size).toBe(0);
+    });
+  it.each([['<title>Opportunity</title>', 200], [shell.replace(id, id + '0'), 200], [shell, 404], [shell, 503]])(
+    'rejects a wrong canonical or an unavailable page', async (html, status) => {
+      const { adapter } = setup(html, job, status);
+      await expect(adapter.deliver(work)).rejects.toMatchObject({ category: 'retryable' });
+    });
+});
